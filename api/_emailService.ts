@@ -151,15 +151,49 @@ export interface SendCampaignParams {
   bodyHtml?: string;
   ctaText?: string;
   from?: string;
-  // Optional test dependency overrides for isolated testing
+  /**
+   * When true, performs read-only eligibility checks.
+   * It must never write campaign history or call Resend.
+   */
+  dryRun?: boolean;
+  // Optional test dependency overrides for isolated automated tests
   _testDb?: any;
   _testFetch?: typeof fetch;
 }
 
-export async function sendCampaignEmailWithGuards(params: SendCampaignParams): Promise<{ success: boolean; error?: string }> {
-  if (!isValidEmail(params.to)) {
-    return { success: false, error: 'INVALID_RECIPIENT_EMAIL' };
+export interface SendCampaignResult {
+  success: boolean;
+  simulated?: boolean;
+  error?: string;
+}
+
+function getHistoryUpdatedAtMs(value: any): number {
+  if (!value) return 0;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
   }
+  return 0;
+}
+
+export async function sendCampaignEmailWithGuards(
+  params: SendCampaignParams
+): Promise<SendCampaignResult> {
+  const dryRun = params.dryRun === true;
+
+      // Defense in depth: live sends are impossible unless the server-side flag is true.
+    // A caller cannot bypass this by omitting the dryRun parameter or injecting a fetch mock.
+
+    if (!isValidEmail(params.to)) {
+      return { success: false, error: 'INVALID_RECIPIENT_EMAIL' };
+    }
+
+    if (!dryRun && process.env.CAMPAIGN_DISPATCH_ENABLED !== 'true') {
+      return { success: false, error: 'CAMPAIGN_DISPATCH_DISABLED' };
+    }
 
   const db = params._testDb || getAdminFirestore();
   if (!db) {
@@ -169,16 +203,66 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
   const userRef = db.collection('users').doc(params.uid);
   const historyRef = userRef.collection('campaign_history').doc(params.campaignId);
 
-  // 1. Transactional Atomic Reservation, LGPD & Premium Check
+  // DRY-RUN is strictly read-only: no transaction reservation, no writes, no Resend call.
+  if (dryRun) {
+    try {
+      const userDoc = await userRef.get();
+      if (!userDoc.exists) {
+        return { success: false, simulated: true, error: 'USER_NOT_FOUND' };
+      }
+
+      const userData = userDoc.data() || {};
+      if (userData.consents?.email !== true) {
+        return { success: false, simulated: true, error: 'LGPD_CONSENT_REQUIRED' };
+      }
+
+      const premiumEvaluation = evaluatePremiumAccess(userData);
+      if (premiumEvaluation.isPremium === true) {
+        return { success: false, simulated: true, error: 'USER_HAS_ACTIVE_PREMIUM' };
+      }
+
+      const historyDoc = await historyRef.get();
+      if (historyDoc.exists) {
+        const historyData = historyDoc.data() || {};
+        const status = historyData.status;
+        const updatedAtMs = getHistoryUpdatedAtMs(historyData.updatedAt);
+        const stalePendingMs = 10 * 60 * 1000;
+
+        if (status === 'SENT') {
+          return { success: false, simulated: true, error: 'ALREADY_SENT' };
+        }
+        if (status === 'UNKNOWN') {
+          return {
+            success: false,
+            simulated: true,
+            error: 'CAMPAIGN_STATE_UNKNOWN_REQUIRES_RECONCILIATION'
+          };
+        }
+        if (status === 'PENDING' && Date.now() - updatedAtMs < stalePendingMs) {
+          return { success: false, simulated: true, error: 'ALREADY_PENDING' };
+        }
+      }
+
+      return { success: true, simulated: true };
+    } catch (err: any) {
+      return {
+        success: false,
+        simulated: true,
+        error: `DRY_RUN_CHECK_ERROR: ${err?.message || err}`
+      };
+    }
+  }
+
+  // LIVE MODE: reserve the campaign atomically after rechecking all guards.
   try {
     const acquireResult = await db.runTransaction(async (transaction: any) => {
       const userDoc = await transaction.get(userRef);
       if (!userDoc.exists) {
         return { status: 'ERROR' as const, error: 'USER_NOT_FOUND' };
       }
-      const userData = userDoc.data();
-      const emailConsent = Boolean(userData?.consents?.email);
-      if (!emailConsent) {
+
+      const userData = userDoc.data() || {};
+      if (userData.consents?.email !== true) {
         return { status: 'ERROR' as const, error: 'LGPD_CONSENT_REQUIRED' };
       }
 
@@ -189,32 +273,31 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
 
       const historyDoc = await transaction.get(historyRef);
       const nowMs = Date.now();
-      const STALE_PENDING_MS = 10 * 60 * 1000; // 10 minutes timeout for abandoned pending reservations
+      const stalePendingMs = 10 * 60 * 1000;
 
       if (historyDoc.exists) {
-        const data = historyDoc.data();
-        const st = data?.status;
-        const updatedAt = data?.updatedAt ? Date.parse(data.updatedAt) : 0;
+        const data = historyDoc.data() || {};
+        const status = data.status;
+        const updatedAtMs = getHistoryUpdatedAtMs(data.updatedAt);
 
-        if (st === 'SENT') {
+        if (status === 'SENT') {
           return { status: 'ERROR' as const, error: 'ALREADY_SENT' };
         }
-        if (st === 'UNKNOWN') {
-          // Requires manual reconciliation, do not retry automatically
-          return { status: 'ERROR' as const, error: 'CAMPAIGN_STATE_UNKNOWN_REQUIRES_RECONCILIATION' };
+        if (status === 'UNKNOWN') {
+          return {
+            status: 'ERROR' as const,
+            error: 'CAMPAIGN_STATE_UNKNOWN_REQUIRES_RECONCILIATION'
+          };
         }
-        if (st === 'PENDING') {
-          if (nowMs - updatedAt < STALE_PENDING_MS) {
-            return { status: 'ERROR' as const, error: 'ALREADY_PENDING' };
-          }
+        if (status === 'PENDING' && nowMs - updatedAtMs < stalePendingMs) {
+          return { status: 'ERROR' as const, error: 'ALREADY_PENDING' };
         }
       }
 
-      // Atomically set state to PENDING
       transaction.set(historyRef, {
         campaignId: params.campaignId,
         channel: 'email',
-        to: params.to,
+        to: params.to.trim(),
         status: 'PENDING',
         createdAt: nowMs,
         updatedAt: new Date().toISOString()
@@ -228,6 +311,18 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
     }
   } catch (err: any) {
     return { success: false, error: `TRANSACTION_ERROR: ${err?.message || err}` };
+  }
+
+  // Recheck immediately before the network operation.
+  if (process.env.CAMPAIGN_DISPATCH_ENABLED !== 'true') {
+    try {
+      await historyRef.set({
+        status: 'FAILED',
+        error: 'CAMPAIGN_DISPATCH_DISABLED_BEFORE_SEND',
+        updatedAt: new Date().toISOString()
+      }, { merge: true });
+    } catch {}
+    return { success: false, error: 'CAMPAIGN_DISPATCH_DISABLED_BEFORE_SEND' };
   }
 
   const apiKey = process.env.RESEND_API_KEY;
@@ -252,10 +347,8 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
 
   const fromEmail = params.from || process.env.RESEND_FROM_EMAIL || 'Aprova Direito <noreply@aprovadireito.com.br>';
   const idempotencyKey = `campaign-${params.campaignId}-${params.uid}`;
-
   const fetchFn = params._testFetch || fetch;
 
-  // 2. Dispatch via Resend API with Idempotency-Key header
   try {
     const response = await fetchFn('https://api.resend.com/emails', {
       method: 'POST',
@@ -266,7 +359,7 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
       },
       body: JSON.stringify({
         from: fromEmail,
-        to: [params.to],
+        to: [params.to.trim()],
         subject,
         html,
         text
@@ -274,11 +367,10 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
     });
 
     if (response.ok) {
-      // 3. Confirm SENT status ONLY upon explicit success confirmation from Resend
       await historyRef.set({
         campaignId: params.campaignId,
         channel: 'email',
-        to: params.to,
+        to: params.to.trim(),
         timestamp: new Date().toISOString(),
         status: 'SENT',
         updatedAt: new Date().toISOString()
@@ -289,7 +381,6 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
 
     const errBody = await response.text();
 
-    // If explicit client error (4xx), Resend rejected it -> FAILED
     if (response.status >= 400 && response.status < 500) {
       await historyRef.set({
         status: 'FAILED',
@@ -300,7 +391,6 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
       return { success: false, error: `RESEND_CLIENT_ERROR_${response.status}: ${errBody}` };
     }
 
-    // If server error (5xx) or ambiguous status -> UNKNOWN (cannot confirm if accepted or dropped)
     await historyRef.set({
       status: 'UNKNOWN',
       error: `RESEND_SERVER_AMBIGUOUS_${response.status}: ${errBody}`,
@@ -308,9 +398,7 @@ export async function sendCampaignEmailWithGuards(params: SendCampaignParams): P
     }, { merge: true });
 
     return { success: false, error: `RESEND_SERVER_AMBIGUOUS_${response.status}: ${errBody}` };
-
   } catch (err: any) {
-    // Network timeout, connection drop -> UNKNOWN (status uncertain, do not retry automatically)
     try {
       await historyRef.set({
         status: 'UNKNOWN',
