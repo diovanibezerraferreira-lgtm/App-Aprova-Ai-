@@ -1,21 +1,36 @@
+
 import type { IncomingMessage, ServerResponse } from 'http';
 import crypto from 'crypto';
 import { getAdminFirestore } from './_firebaseAdmin.js';
 import { evaluatePremiumAccess } from './_premiumValidity.js';
 import { sendCampaignEmailWithGuards } from './_emailService.js';
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown
+): void {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader(
+    'Cache-Control',
+    'no-store, no-cache, must-revalidate, private'
+  );
   res.end(JSON.stringify(payload));
 }
 
-function timingSafeCompare(provided: string, expected: string): boolean {
+function timingSafeCompare(
+  provided: string,
+  expected: string
+): boolean {
   try {
     const bufA = Buffer.from(provided);
     const bufB = Buffer.from(expected);
-    if (bufA.length !== bufB.length) return false;
+
+    if (bufA.length === 0 || bufA.length !== bufB.length) {
+      return false;
+    }
+
     return crypto.timingSafeEqual(bufA, bufB);
   } catch {
     return false;
@@ -23,53 +38,67 @@ function timingSafeCompare(provided: string, expected: string): boolean {
 }
 
 function verifyCronSecret(req: IncomingMessage): boolean {
-  // CRON_SECRET is the only accepted secret for this endpoint.
-  // DIAGNOSTIC_SECRET and general admin headers must not authorize campaign dispatch.
   const expected = (process.env.CRON_SECRET || '').trim();
+
   if (!expected) return false;
 
   const customHeader = req.headers['x-cron-secret'];
-  const customToken = typeof customHeader === 'string' ? customHeader.trim() : '';
+  const customToken =
+    typeof customHeader === 'string' ? customHeader.trim() : '';
 
   const authorization = req.headers.authorization;
   const bearerToken =
-    typeof authorization === 'string' && authorization.toLowerCase().startsWith('bearer ')
+    typeof authorization === 'string' &&
+    authorization.toLowerCase().startsWith('bearer ')
       ? authorization.slice(7).trim()
       : '';
 
   const presented = customToken || bearerToken;
-  return Boolean(presented) && timingSafeCompare(presented, expected);
+
+  return Boolean(presented) &&
+    timingSafeCompare(presented, expected);
 }
 
-function getTimestampMs(value: any, fallback: number): number {
-  if (!value) return fallback;
-
-  if (typeof value.toMillis === 'function') {
-    const result = value.toMillis();
-    return Number.isFinite(result) ? result : fallback;
+function getTimestampMs(value: any): number | null {
+  if (value === null || value === undefined) {
+    return null;
   }
 
-  if (value instanceof Date) {
-    const result = value.getTime();
-    return Number.isFinite(result) ? result : fallback;
+  try {
+    if (typeof value.toMillis === 'function') {
+      const result = value.toMillis();
+      return Number.isFinite(result) ? result : null;
+    }
+
+    if (value instanceof Date) {
+      const result = value.getTime();
+      return Number.isFinite(result) ? result : null;
+    }
+
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+
+    if (typeof value === 'string' && value.trim()) {
+      const result = Date.parse(value);
+      return Number.isFinite(result) ? result : null;
+    }
+  } catch {
+    return null;
   }
 
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value;
-  }
-
-  if (typeof value === 'string') {
-    const result = Date.parse(value);
-    return Number.isFinite(result) ? result : fallback;
-  }
-
-  return fallback;
+  return null;
 }
 
-export default async function handler(req: IncomingMessage, res: ServerResponse) {
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+) {
   if (req.method !== 'GET' && req.method !== 'POST') {
     res.setHeader('Allow', 'GET, POST');
-    return sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' });
+    return sendJson(res, 405, {
+      error: 'METHOD_NOT_ALLOWED'
+    });
   }
 
   if (!verifyCronSecret(req)) {
@@ -80,16 +109,24 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
 
   const db = getAdminFirestore();
+
   if (!db) {
-    return sendJson(res, 500, { error: 'DATABASE_NOT_INITIALIZED' });
+    return sendJson(res, 500, {
+      error: 'DATABASE_NOT_INITIALIZED'
+    });
   }
 
-  const dispatchEnabled = process.env.CAMPAIGN_DISPATCH_ENABLED === 'true';
+  const dispatchEnabled =
+    process.env.CAMPAIGN_DISPATCH_ENABLED === 'true';
 
   try {
-    // Keep the existing bounded batch size for the Vercel execution window.
-    const usersSnap = await db.collection('users').limit(50).get();
+    const usersSnap = await db
+      .collection('users')
+      .limit(100)
+      .get();
+
     const nowMs = Date.now();
+
     const results: Array<{
       campaignId: string;
       ageDays: number;
@@ -97,23 +134,59 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       reason?: string;
     }> = [];
 
+    let skippedInvalidDate = 0;
+    let skippedInvalidEmail = 0;
+    let skippedNoConsent = 0;
+    let skippedPremium = 0;
+
     const targetMilestones = [0, 1, 3, 5, 7];
 
     for (const doc of usersSnap.docs) {
       const userData = doc.data() || {};
+
       const email = userData.email;
 
-      if (typeof email !== 'string' || !email.trim()) continue;
-      if (userData.consents?.email !== true) continue;
+      if (typeof email !== 'string' || !email.trim()) {
+        skippedInvalidEmail++;
+        continue;
+      }
 
-      const premiumEval = evaluatePremiumAccess(userData, nowMs);
-      if (premiumEval.isPremium) continue;
+      if (userData.consents?.email !== true) {
+        skippedNoConsent++;
+        continue;
+      }
 
-      const createdAtMs = getTimestampMs(userData.createdAt, nowMs);
-      const ageDays = Math.max(0, Math.floor((nowMs - createdAtMs) / (1000 * 60 * 60 * 24)));
-      const matchedMilestone = targetMilestones.find(milestone => ageDays === milestone);
+      const premiumEval = evaluatePremiumAccess(
+        userData,
+        nowMs
+      );
 
-      if (matchedMilestone === undefined) continue;
+      if (premiumEval.isPremium) {
+        skippedPremium++;
+        continue;
+      }
+
+      const createdAtMs = getTimestampMs(userData.createdAt);
+
+      if (
+        createdAtMs === null ||
+        createdAtMs > nowMs
+      ) {
+        skippedInvalidDate++;
+        continue;
+      }
+
+      const ageDays = Math.floor(
+        (nowMs - createdAtMs) / (1000 * 60 * 60 * 24)
+      );
+
+      const matchedMilestone = targetMilestones.find(
+        milestone => milestone === ageDays
+      );
+
+      if (matchedMilestone === undefined) {
+        continue;
+      }
 
       const campaignId = `campaign-day-${matchedMilestone}`;
 
@@ -131,7 +204,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         outcome: dispatchResult.success
           ? (dispatchEnabled ? 'SENT' : 'SIMULATED')
           : 'SKIPPED',
-        ...(dispatchResult.error ? { reason: dispatchResult.error } : {})
+        ...(dispatchResult.error
+          ? { reason: dispatchResult.error }
+          : {})
       });
     }
 
@@ -139,13 +214,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       success: true,
       dispatchEnabled,
       mode: dispatchEnabled ? 'live' : 'dry-run',
+      scannedCount: usersSnap.size,
       processedCount: results.length,
+      skipped: {
+        invalidEmail: skippedInvalidEmail,
+        noEmailConsent: skippedNoConsent,
+        activePremium: skippedPremium,
+        invalidOrMissingCreatedAt: skippedInvalidDate
+      },
       results,
       timestamp: new Date().toISOString()
     });
+
   } catch (err: any) {
-    // Avoid logging recipient addresses or user document contents.
-    console.error('Error in /api/campaign-dispatch:', err?.message || 'INTERNAL_ERROR');
-    return sendJson(res, 500, { error: 'INTERNAL_ERROR' });
+    console.error(
+      'Error in /api/campaign-dispatch:',
+      err?.message || 'INTERNAL_ERROR'
+    );
+
+    return sendJson(res, 500, {
+      error: 'INTERNAL_ERROR'
+    });
   }
 }
